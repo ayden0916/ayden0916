@@ -13,7 +13,7 @@
 :root[data-theme="dark"]{--bg:#101013;--surface:#1c1c21;--fill:#2c2c34;--line:#2c2c34;--ink:#f4f4f6;--muted:#9e9ea8;--accent:#4a90ff;--soft:#1b2a44;color-scheme:dark}
 *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
 body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.5 "Pretendard Variable",-apple-system,system-ui,"Apple SD Gothic Neo",sans-serif;letter-spacing:-.01em;word-break:keep-all;overflow-wrap:anywhere}
-main{max-width:430px;margin:0 auto;padding:12px 20px 0}
+main{position:relative;max-width:430px;margin:0 auto;padding:12px 20px 0}
 section{display:flex;flex-direction:column;gap:16px;min-height:calc(100vh - 12px)}
 [hidden]{display:none!important}
 button,input{font:inherit;color:inherit;letter-spacing:inherit}
@@ -41,6 +41,8 @@ input{width:100%;background:transparent;border:0;border-radius:12px;padding:14px
 .top{display:flex;align-items:center;gap:8px;min-height:48px}
 .top button{font-size:24px;padding:8px 8px 8px 0;flex:none}
 .top div{min-width:0}
+.top{padding-right:52px}
+#slot{position:absolute;top:16px;right:20px;width:40px;height:40px}
 .top b{font-size:17px}
 .now{padding:20px 22px;min-height:208px;display:flex;flex-direction:column;gap:12px}
 .meta{display:flex;align-items:center;gap:12px}
@@ -80,6 +82,7 @@ li .mini{color:var(--muted);padding:12px 9px;font-size:17px;flex:none}
 </head>
 <body>
 <main>
+  <div id="slot" hidden></div>
   <section id="home">
     <h1>익히고 싶은 구문을<br>대충 적어도 됨</h1>
     <form id="form" class="box entry">
@@ -115,6 +118,7 @@ li .mini{color:var(--muted);padding:12px 9px;font-size:17px;flex:none}
     </div>
     </div>
     <ol id="list" class="box"></ol>
+    <p class="muted" id="voiceInfo"></p>
     <p class="muted" id="pMsg" role="status"></p>
     <div class="dock"><button class="primary" id="toQuiz">한글 보고 말하기 테스트</button></div>
   </section>
@@ -168,6 +172,7 @@ let queue = [], total = 0;
 function screen(name){
   stop();
   ["home","player","quiz"].forEach(s=>$(s).hidden = s!==name);
+  placeSound();
   window.scrollTo(0,0);
 }
 
@@ -237,8 +242,19 @@ Reply with JSON only: {"en":string,"ko":string (natural Korean)}`,{cache:false})
   }catch{ $("pMsg").textContent="만들기 실패. 다시 시도 필요" }
   if(set===s && !$("player").hidden) render();
 }
-function say(text, onWord, onEnd){
-  if(!window.speechSynthesis){ $("pMsg").textContent="이 브라우저는 음성 재생 미지원"; return false }
+/* 음성: Claude 음성(TTS) 우선, 없는 화면에서는 기기 기본 음성 */
+let tts = null, ownButton = false, soundOn = false, speakSeq = 0;
+function note(text){ $($("quiz").hidden ? "pMsg" : "qHint").textContent = text }
+function voiceLabel(){
+  $("voiceInfo").textContent = !tts ? "음성: 기기 기본" : ownButton && !soundOn ? "음성: Claude (오른쪽 위 소리 버튼을 켜야 재생)" : "음성: Claude";
+}
+function placeSound(){
+  const home = !$("home").hidden;
+  $("slot").hidden = home;
+  tts?.soundButton?.(home ? null : $("slot")).then(v=>{ ownButton=v; voiceLabel() }).catch(()=>{});
+}
+function deviceSay(text, onWord, onEnd){
+  if(!window.speechSynthesis){ note("이 화면은 음성 재생 미지원"); return false }
   speechSynthesis.cancel();
   const u = new SpeechSynthesisUtterance(text); u.lang="en-US"; u.rate=rate;
   if(onWord) u.onboundary = e => onWord(e.charIndex);
@@ -249,7 +265,27 @@ function say(text, onWord, onEnd){
   speechSynthesis.speak(u);
   return true;
 }
-function stop(){ run++; clearTimeout(timer); playing=false; window.speechSynthesis?.cancel(); $("play").classList.remove("on") }
+function say(text, onWord, onEnd){
+  const seq = ++speakSeq;
+  if(!tts) return deviceSay(text, onWord, onEnd);
+  tts.speak(text,{language:"en",rate}).then(()=>{ if(seq===speakSeq) onEnd?.() }).catch(e=>{
+    if(seq!==speakSeq || e?.reason==="replaced" || e?.reason==="stopped") return;
+    if(["rate_limited","unavailable","upstream_error"].includes(e?.code)){
+      $("voiceInfo").textContent = "음성: 기기 기본 (Claude 음성 일시 불가)";
+      if(!deviceSay(text, onWord, onEnd)) stop();
+      return;
+    }
+    stop();
+    note(e?.code==="not_granted" ? "읽어주기가 꺼져 있음. 권한 메뉴에서 켜기" : ownButton && !soundOn ? "오른쪽 위 소리 버튼을 켠 뒤 다시 재생" : "재생이 멈춤. 다시 누르기");
+  });
+  return true;
+}
+function stop(){
+  run++; speakSeq++; clearTimeout(timer); playing=false;
+  window.speechSynthesis?.cancel();
+  if(tts?.active?.()) tts.stop().catch(()=>{});
+  $("play").classList.remove("on");
+}
 function start(){
   stop(); const id = run; playing = true; render();
   const text = set.items[i].en;
@@ -302,6 +338,13 @@ const restore = d => {
 };
 window.claude?.hot?.ready ? window.claude.hot.ready(restore) : restore(window.claude?.hot?.data);
 window.claude?.use?.("sample").then(s=>sample=s).catch(()=>{});
+voiceLabel();
+window.claude?.use?.("tts").then(t=>{
+  if(!t) return;
+  stop(); tts = t;
+  t.onSound?.(e=>{ soundOn=e.on; if(e.drawn && !e.on) stop(); voiceLabel() });
+  placeSound(); voiceLabel(); if(set) render();
+}).catch(()=>{});
 </script>
 </body>
 </html>
